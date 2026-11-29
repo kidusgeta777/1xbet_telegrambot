@@ -1532,9 +1532,8 @@ class Bot:
                     "from_chat_id": proof["chat"]["id"],
                     "message_id": proof["message_id"],
                 }
-                cd = as_json(await self.tg("forwardMessage", fwd))
-                if not (cd and cd.get("ok")):
-                    cd = as_json(await self.tg("copyMessage", fwd))
+                # copyMessage sends the receipt as a fresh message: no "Forwarded from" header, so the sender is hidden
+                await self.tg("copyMessage", fwd)
             d = as_json(await self.send(aid, card_text, markup))
             mid = ((d or {}).get("result") or {}).get("message_id")
             if mid:
