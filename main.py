@@ -68,7 +68,8 @@ DEFAULTS = {
     "wit_on": True,
     "min_dep": 50,
     "max_dep": 100000,
-    "pay_info": "Ask the admin for payment details.",
+    "pay_info": "Ask the admin for payment details.",  # legacy free text, shown only when no payment methods are set
+    "pay_methods": [],  # [{"n": "CBE", "a": "1000123456789"}, ...] shown with one-tap Copy buttons
     "welcome": "Request a deposit or withdrawal in just a few taps.",
     "support": SUPPORT_USER,
     "alt_on": False,  # Alt mode: requests go to the alt agents instead of the main admins
@@ -78,6 +79,8 @@ DEFAULTS = {
 }
 ALT_KEYS = ("min_dep", "max_dep", "pay_info", "support")  # what an alt agent can set for themself
 MAX_ALTS = 5
+MAX_PAY = 6  # payment methods (name + account) an admin / agent can list
+PAY_NAME_MAX = 20  # max length of a payment method name (it is also the Copy button label)
 STATS0 = {"dep_req": 0, "dep_ok": 0, "dep_no": 0, "dep_cl": 0,
           "wit_req": 0, "wit_ok": 0, "wit_no": 0, "wit_cl": 0}
 
@@ -117,6 +120,32 @@ def as_json(body):
         return json.loads(body)
     except Exception:
         return None
+
+
+def parse_pay_name(text):
+    """Payment method name, e.g. 'CBE' or 'Telebirr'. Returns None if empty or too long."""
+    name = " ".join((text or "").split())
+    return name if 0 < len(name) <= PAY_NAME_MAX else None
+
+
+def parse_pay_acc(text):
+    """Account number / phone. Spaces are removed so Copy gives a clean value. None if invalid."""
+    acc = re.sub(r"\s+", "", text or "")
+    return acc if re.fullmatch(r"[A-Za-z0-9+\-_.]{3,40}", acc) else None
+
+
+def clean_methods(items):
+    return [
+        {"n": str(m["n"]), "a": str(m["a"])}
+        for m in (items or [])
+        if isinstance(m, dict) and m.get("n") and m.get("a")
+    ][:MAX_PAY]
+
+
+def pay_copy_rows(methods):
+    """One 'Copy <name>' button per method (two per row). copy_text copies on tap, no server round trip."""
+    btns = [{"text": f"Copy {m['n']}"[:60], "copy_text": {"text": m["a"][:256]}} for m in methods]
+    return [btns[i:i + 2] for i in range(0, len(btns), 2)]
 
 
 # ---------- Rich text: Telegram formatting / Markdown -> Telegram HTML ----------
@@ -484,6 +513,8 @@ class Bot:
         for k in ALT_KEYS:
             if k in prof:
                 s[k] = prof[k]
+        # never show the main admin's account while an agent is in use
+        s["pay_methods"] = list(prof.get("pay_methods") or [])
         # the main switches stay a master kill-switch; the agent has their own on top
         s["dep_on"] = bool(s["dep_on"]) and bool(prof.get("dep_on", True))
         s["wit_on"] = bool(s["wit_on"]) and bool(prof.get("wit_on", True))
@@ -814,6 +845,7 @@ class Bot:
             ("Deposits", "<b>On</b>" if s["dep_on"] else "<b>Off</b>"),
             ("Withdrawals", "<b>On</b>" if s["wit_on"] else "<b>Off</b>"),
             ("Deposit limits", f"{fmt(s['min_dep'])} – {fmt(s['max_dep'])} ETB"),
+            ("Payment", esc(", ".join(m["n"] for m in clean_methods(s.get("pay_methods")))) or "<i>not set</i>"),
             ("Support", support),
             ("Alt mode", f"<b>On</b> · {len(s.get('alts') or [])} agent(s)" if s.get("alt_on") else "<b>Off</b>"),
         ]
@@ -828,7 +860,7 @@ class Bot:
                 {"text": "Max deposit", "callback_data": "adm:set:max_dep"},
             ],
             [
-                {"text": "Payment info", "callback_data": "adm:set:pay_info"},
+                {"text": "Payment methods", "callback_data": "adm:pm"},
                 {"text": "Welcome text", "callback_data": "adm:set:welcome"},
             ],
             [
@@ -1171,7 +1203,7 @@ class Bot:
         """Callback data for the alt agent screens: 'ag:' for the agent themself, 'adm:alt..' for the owner."""
         if mine:
             return "ag:" + ":".join(parts)
-        op = {"home": "alta", "set": "alts", "t": "altt"}[parts[0]]
+        op = {"home": "alta", "set": "alts", "t": "altt", "pm": "altp"}[parts[0]]
         return ":".join(["adm", op, str(aid), *parts[1:]]) if parts[0] != "home" else f"adm:alta:{aid}"
 
     async def alt_prof_view(self, aid, mine, note=""):
@@ -1187,13 +1219,19 @@ class Bot:
             sup = f"@{esc(prof['support'])}" if prof["support"] else "none"
         else:
             sup = f"@{esc(s['support'])} <i>(main)</i>" if s["support"] else "<i>(main)</i> none"
-        pay = esc(plain(prof["pay_info"])[:80]) if prof.get("pay_info") else "⚠️ <b>not set</b>"
+        pms = clean_methods(prof.get("pay_methods"))
+        if pms:
+            pay = esc(", ".join(f"{m['n']} {m['a']}" for m in pms)[:80])
+        elif prof.get("pay_info"):
+            pay = esc(plain(prof["pay_info"])[:80])
+        else:
+            pay = "⚠️ <b>not set</b>"
         rows = [
             ("Agent", f"{esc(await self.agent_name(aid))} · <code>{aid}</code>"),
             ("Status", "<b>In use</b>" if in_use else "Not in use"),
             ("Min deposit", money("min_dep")),
             ("Max deposit", money("max_dep")),
-            ("Payment info", pay),
+            ("Payment methods", pay),
             ("Support", sup),
             ("Deposits", "<b>On</b>" if prof.get("dep_on", True) else "<b>Off</b>"),
             ("Withdrawals", "<b>On</b>" if prof.get("wit_on", True) else "<b>Off</b>"),
@@ -1204,7 +1242,7 @@ class Bot:
         markup = {"inline_keyboard": [
             [{"text": "Min deposit", "callback_data": cb("set", "min_dep")},
              {"text": "Max deposit", "callback_data": cb("set", "max_dep")}],
-            [{"text": "Payment info", "callback_data": cb("set", "pay_info")},
+            [{"text": "Payment methods", "callback_data": cb("pm")},
              {"text": "Support", "callback_data": cb("set", "support")}],
             [{"text": f"Deposits: {'On' if prof.get('dep_on', True) else 'Off'}", "callback_data": cb("t", "dep")},
              {"text": f"Withdrawals: {'On' if prof.get('wit_on', True) else 'Off'}", "callback_data": cb("t", "wit")}],
@@ -1270,6 +1308,8 @@ class Bot:
         if aid not in self.alts:
             return await self.answer(q, "This agent no longer exists.", True)
         note = ""
+        if parts[0] == "pm":
+            return await self.pm_action(q, chat_id, aid, parts[1:], mine)
         if parts[0] == "set" and len(parts) == 2 and parts[1] in ALT_KEYS:
             await self.answer(q)
             return await self.ask_alt_setting(chat_id, aid, parts[1], mine)
@@ -1286,6 +1326,131 @@ class Bot:
         await self.answer(q)
         out, markup = await self.alt_prof_view(aid, mine, note)
         return await self.ui(chat_id, out, markup)
+
+    # ---------- Payment methods (name + account, shown to customers with a Copy button) ----------
+    def pm_cb(self, aid, mine, *sub):
+        """Callback data for the payment-methods screens: main admin, an agent themself, or the owner editing an agent."""
+        if not aid:
+            return ":".join(["adm", "pm", *sub])
+        if mine:
+            return ":".join(["ag", "pm", *sub])
+        return ":".join(["adm", "altp", str(aid), *sub])
+
+    @staticmethod
+    def pm_list(s, aid):
+        src = ((s.get("alt_prof") or {}).get(str(aid)) or {}) if aid else s
+        return clean_methods(src.get("pay_methods"))
+
+    @staticmethod
+    def pm_put(s, aid, methods):
+        if aid:
+            profs = s.get("alt_prof") or {}
+            prof = dict(profs.get(str(aid)) or {})
+            prof["pay_methods"] = methods
+            profs[str(aid)] = prof
+            s["alt_prof"] = profs
+        else:
+            s["pay_methods"] = methods
+
+    async def pm_view(self, aid, mine, note=""):
+        s = await self.settings()
+        methods = self.pm_list(s, aid)
+        if methods:
+            lines = "\n".join(f"{esc(m['n'])} : <code>{esc(m['a'])}</code>" for m in methods)
+            body = f"<blockquote>{lines}</blockquote>"
+        else:
+            body = "<i>No payment methods yet.</i>"
+        text = (
+            f"<b>Payment methods</b>\n\n{note}{body}\n\n"
+            "Customers see these on the deposit payment step, each with a <b>Copy</b> button "
+            "that copies the account number."
+        )
+        rows = []
+        if len(methods) < MAX_PAY:
+            rows.append([{"text": "Add method", "callback_data": self.pm_cb(aid, mine, "add")}])
+        for i, m in enumerate(methods):
+            rows.append([{"text": f"Remove {m['n']}"[:40], "callback_data": self.pm_cb(aid, mine, "rm", str(i))}])
+        back = "adm:home" if not aid else ("ag:home" if mine else f"adm:alta:{aid}")
+        rows.append([{"text": "Back", "callback_data": back}])
+        return text, {"inline_keyboard": rows}
+
+    async def pm_action(self, q, chat_id, aid, sub, mine):
+        """sub: [] | ['add'] | ['rm', index]"""
+        aid = str(aid) if aid else ""
+        note = ""
+        if sub[:1] == ["add"]:
+            if self.kv is None:
+                return await self.answer(q, "Storage not connected: can't save.", True)
+            s = await self.settings()
+            if len(self.pm_list(s, aid)) >= MAX_PAY:
+                note = err(f"You can list up to {MAX_PAY} methods. Remove one first.")
+            else:
+                await self.answer(q)
+                return await self.ask_pm_name(chat_id, aid, mine)
+        elif sub[:1] == ["rm"] and len(sub) == 2 and sub[1].isdigit():
+            s = await self.settings()
+            methods = self.pm_list(s, aid)
+            i = int(sub[1])
+            if i < len(methods):
+                gone = methods.pop(i)
+                self.pm_put(s, aid, methods)
+                if not await self.save_settings(s):
+                    return await self.answer(q, "Storage not connected: can't save.", True)
+                note = f"<b>Removed</b> · {esc(gone['n'])}\n\n"
+        await self.answer(q)
+        out, markup = await self.pm_view(aid, mine, note)
+        return await self.ui(chat_id, out, markup)
+
+    async def ask_pm_name(self, chat_id, aid, mine, error=None):
+        note = err(error) if error else ""
+        text = (
+            f"<b>Add payment method</b> · Step 1 of 2\n\n{note}"
+            f"Send the <b>payment method name</b>, for example <code>CBE</code> or <code>Telebirr</code> "
+            f"(up to {PAY_NAME_MAX} characters).\n\n{self.how_to()}"
+        )
+        await self.step(chat_id, text, self.prompt_markup("Payment method name"),
+                        {"step": "pmn", "aid": aid, "mine": bool(mine)})
+
+    async def ask_pm_acc(self, chat_id, aid, mine, name, error=None):
+        note = err(error) if error else ""
+        text = (
+            f"<b>Add payment method</b> · Step 2 of 2\n\n{note}"
+            f"{card([('Method', f'<b>{esc(name)}</b>')])}\n\n"
+            f"Send the <b>account number</b> (or phone number) for <b>{esc(name)}</b>.\n\n{self.how_to()}"
+        )
+        await self.step(chat_id, text, self.prompt_markup("Account number"),
+                        {"step": "pma", "aid": aid, "mine": bool(mine), "name": name})
+
+    async def on_pm_msg(self, msg, state):
+        chat_id = msg["chat"]["id"]
+        aid, mine = str(state.get("aid") or ""), bool(state.get("mine"))
+        text = msg.get("text") or ""
+        if state.get("step") == "pmn":
+            name = parse_pay_name(text)
+            if not name:
+                return await self.ask_pm_name(chat_id, aid, mine, f"Send a name of 1 to {PAY_NAME_MAX} characters.")
+            return await self.ask_pm_acc(chat_id, aid, mine, name)
+        name = state.get("name") or ""
+        acc = parse_pay_acc(text)
+        if not name:
+            return await self.ask_pm_name(chat_id, aid, mine)
+        if not acc:
+            return await self.ask_pm_acc(chat_id, aid, mine, name,
+                                         "Send a valid account number (3 to 40 letters, digits, + - . _).")
+        s = await self.settings()
+        methods = [m for m in self.pm_list(s, aid) if m["n"].lower() != name.lower()]  # same name = replace
+        if len(methods) >= MAX_PAY:
+            await self.clear_state(chat_id)
+            out, markup = await self.pm_view(aid, mine, err(f"You can list up to {MAX_PAY} methods. Remove one first."))
+            return await self.ui(chat_id, out, markup)
+        methods.append({"n": name, "a": acc})
+        self.pm_put(s, aid, methods)
+        saved = await self.save_settings(s)
+        await self.clear_state(chat_id)
+        note = (f"<b>Saved</b> · {esc(name)}\n\n" if saved else
+                err("Couldn't save. Connect a KV namespace named <code>SETTINGS</code> first."))
+        out, markup = await self.pm_view(aid, mine, note)
+        await self.ui(chat_id, out, markup)
 
     async def ask_alt(self, chat_id, error=None):
         if self.kv is None:
@@ -1934,8 +2099,13 @@ class Bot:
         await self.show_pay_step(chat_id, amount, xid, s, error=error)
 
     async def show_pay_step(self, chat_id, amount, xid, s, error=None):
-        pay = s["pay_info"]
-        pay_block = pay if "<blockquote" in pay else f"<blockquote>{pay}</blockquote>"
+        methods = clean_methods(s.get("pay_methods"))
+        if methods:
+            lines = "\n".join(f"{esc(m['n'])} : <code>{esc(m['a'])}</code>" for m in methods)
+            pay_block = f"<blockquote>{lines}</blockquote>"
+        else:  # legacy free-text payment info
+            pay = s["pay_info"]
+            pay_block = pay if "<blockquote" in pay else f"<blockquote>{pay}</blockquote>"
         note = err(error) if error else ""
         body = (
             f"{head(DEP3)}\n\n{note}"
@@ -1948,8 +2118,12 @@ class Bot:
             "After paying, send a <b>screenshot</b> or the <b>transaction ID</b>.\n"
             f"{self.how_to()}"
         )
+        markup = self.prompt_markup("Screenshot or transaction ID")
+        copy_rows = pay_copy_rows(methods)
+        if copy_rows and "inline_keyboard" in markup:  # Copy buttons above Cancel
+            markup = {"inline_keyboard": copy_rows + markup["inline_keyboard"]}
         await self.step(
-            chat_id, body, self.prompt_markup("Screenshot or transaction ID"),
+            chat_id, body, markup,
             {"step": "dep3", "amount": str(amount), "xid": xid},
         )
 
@@ -2193,6 +2367,14 @@ class Bot:
                 await self.delete(chat_id, msg["message_id"])
             return await self.save_alt_setting(msg, state)
 
+        # Admin / agent is adding a payment method (name, then account)
+        if step in ("pmn", "pma"):
+            pa = str(state.get("aid") or "")
+            if self.is_admin(uid) if not pa else (self.is_owner(uid) or (str(uid) in self.alts and str(uid) == pa)):
+                if self.kv is not None:
+                    await self.delete(chat_id, msg["message_id"])
+                return await self.on_pm_msg(msg, state)
+
         # Owner is typing the ID of an alt agent to add
         if step == "alt" and self.is_owner(uid):
             if self.kv is not None:
@@ -2383,7 +2565,7 @@ class Bot:
             if str(uid) not in self.alts:
                 return await self.answer(q, "Not allowed", True)
             parts = data.split(":")[1:]
-            if not parts or parts[0] not in ("home", "set", "t"):
+            if not parts or parts[0] not in ("home", "set", "t", "pm"):
                 return await self.answer(q)
             if parts[0] != "set":
                 await self.clear_state(chat_id)
@@ -2511,6 +2693,8 @@ class Bot:
             parts = data.split(":")
             if parts[1] != "set":
                 await self.clear_state(chat_id)
+            if parts[1] == "pm":
+                return await self.pm_action(q, chat_id, None, parts[2:], False)
             if parts[1] == "bc":
                 await self.answer(q)
                 return await self.ask_broadcast(chat_id)
@@ -2535,8 +2719,8 @@ class Bot:
                 if parts[1] == "altadd":
                     await self.answer(q)
                     return await self.ask_alt(chat_id)
-                if parts[1] in ("alta", "alts", "altt") and len(parts) >= 3:
-                    op = {"alta": ["home"], "alts": ["set"], "altt": ["t"]}[parts[1]] + parts[3:]
+                if parts[1] in ("alta", "alts", "altt", "altp") and len(parts) >= 3:
+                    op = {"alta": ["home"], "alts": ["set"], "altt": ["t"], "altp": ["pm"]}[parts[1]] + parts[3:]
                     return await self.alt_prof_action(q, chat_id, parts[2], op, False)
                 if parts[1] == "altuse" and len(parts) == 3 and parts[2] in alts:
                     s["alt_cur"] = parts[2]
@@ -2549,7 +2733,7 @@ class Bot:
                     prof = (s.get("alt_prof") or {}).get(cur) or {}
                     if not s.get("alt_on") and not alts:
                         note = err("Add an alt agent first.")
-                    elif not s.get("alt_on") and not prof.get("pay_info"):
+                    elif not s.get("alt_on") and not (prof.get("pay_info") or clean_methods(prof.get("pay_methods"))):
                         note = err("Set the payment info of the agent in use first (⚙ next to their name). "
                                    "Customers would otherwise pay the wrong account.")
                     else:
