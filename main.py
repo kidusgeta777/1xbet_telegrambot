@@ -445,6 +445,11 @@ class Bot:
         await self.set_state(chat_id, st)
 
     async def answer(self, q, text=None, alert=False):
+        if not q.get("id"):  # started by a /command, not a button: show the note as a normal message
+            if text:
+                await self.send(q["message"]["chat"]["id"], esc(text),
+                                {"inline_keyboard": [[{"text": "Main menu", "callback_data": "menu"}]]})
+            return None
         payload = {"callback_query_id": q["id"]}
         if text:
             payload["text"] = text
@@ -2079,6 +2084,10 @@ class Bot:
              "<b>Is agent online?</b> · ask the agent to confirm they are available."),
             "<b>Support</b> · contact the admin if you have a problem.\n",
             "/start · main menu",
+            "/deposit · start a deposit",
+            "/withdraw · start a withdrawal",
+            "/refer · your referral link",
+            "/online_check · ask if the agent is online",
             "/history · my request",
             "/help · this message",
         ]
@@ -2372,6 +2381,15 @@ class Bot:
             out, markup = await self.alt_prof_view(uid, True)
             return await self.ui(chat_id, out, markup)
 
+        cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") and text.split() else ""
+        if cmd in ("/deposit", "/withdraw", "/refer", "/online_check"):
+            await self.delete(chat_id, self.pm)
+            if self.kv is not None:
+                await self.delete(chat_id, msg["message_id"])
+            self.pm = None
+            await self.clear_state(chat_id)
+            return await self.run_command(msg, cmd)
+
         if text.startswith("/help") or text.startswith("/history"):
             await self.delete(chat_id, self.pm)
             if self.kv is not None:
@@ -2478,6 +2496,39 @@ class Bot:
             )
 
         await self.menu(chat_id, uid)
+
+    async def run_command(self, msg, cmd):
+        """/deposit /withdraw /refer /online_check: same as tapping the matching menu button."""
+        chat_id = msg["chat"]["id"]
+        uid = msg["from"]["id"]
+        if cmd == "/refer":
+            out, markup = await self.refer_view(uid)
+            return await self.ui(chat_id, out, markup)
+
+        s = await self.eff_settings()
+        # a fake "button press" so the existing flow code can be reused (id None = answer with a message)
+        q = {"id": None, "from": msg["from"], "message": {"chat": msg["chat"], "message_id": None}}
+
+        if cmd == "/online_check":
+            if self.is_agent(uid):
+                return await self.ui(chat_id, "<b>Online check</b>\n\nAgents and admins don't need the online check.",
+                                     await self.user_markup(s, uid))
+            return await self.online_ask(q)
+
+        go = "deposit" if cmd == "/deposit" else "withdraw"
+        is_dep = go == "deposit"
+        menu = await self.user_markup(s, uid)
+        if not s["dep_on" if is_dep else "wit_on"]:
+            return await self.ui(chat_id, "<b>Temporarily unavailable</b>\n\nPlease try again later.", menu)
+        if not await self.rate_ok(uid):
+            return await self.ui(chat_id, "Too many requests. Please try again later.", menu)
+        if await self.has_open_request(uid):
+            return await self.ui(chat_id, OPEN_MSG, menu)
+        if await self.online_needed(uid):
+            return await self.online_ask(q, go=go)
+        if is_dep:
+            return await self.ask_amount(chat_id, s)
+        return await self.ask_wit_code(chat_id)
 
     async def on_callback(self, q):
         data = q.get("data") or ""
@@ -2849,6 +2900,10 @@ class Default(WorkerEntrypoint):
         })
         cmds = await bot.tg("setMyCommands", {"commands": [
             {"command": "start", "description": "Main menu"},
+            {"command": "deposit", "description": "Deposit money"},
+            {"command": "withdraw", "description": "Withdraw money"},
+            {"command": "refer", "description": "Refer a friend"},
+            {"command": "online_check", "description": "Is the agent online?"},
             {"command": "history", "description": "My request"},
             {"command": "help", "description": "How it works"},
         ]})
