@@ -19,7 +19,7 @@ import re
 import time
 import traceback
 from html import escape as esc, unescape
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import js
 from js import fetch as js_fetch
@@ -373,6 +373,7 @@ class Bot:
             self.admins.insert(0, self.owner)
         self.secret = getattr(env, "WEBHOOK_SECRET", None)
         self.kv = getattr(env, "SETTINGS", None)
+        self.env_ref = env
         self.pm = None  # id of the bot message currently on screen (edited in place)
         self._u = {}  # user id -> record
         self._fresh = set()  # records that were not stored yet (new user / old layout)
@@ -785,7 +786,7 @@ class Bot:
                 {"text": "Deposit", "callback_data": "deposit"},
                 {"text": "Withdraw", "callback_data": "withdraw"},
             ],
-            [{"text": "My request", "callback_data": "hist"}],
+            [{"text": "My request", "callback_data": "hist"}, {"text": "Refer", "callback_data": "ref"}],
             [{"text": "Is agent online?", "callback_data": "ao:ask"}],
             [{"text": "Contact support", "url": self.support_url(s)}],
         ]
@@ -801,7 +802,7 @@ class Bot:
         if self.is_admin(uid):
             return self.menu_markup(s, True)
         rows = [
-            [{"text": "My request", "callback_data": "hist"}],
+            [{"text": "My request", "callback_data": "hist"}, {"text": "Refer", "callback_data": "ref"}],
             [{"text": "Is agent online?", "callback_data": "ao:ask"}],
             [{"text": "Contact support", "url": self.support_url(s)}],
         ]
@@ -2031,12 +2032,48 @@ class Bot:
         rows.append([{"text": "Main menu", "callback_data": "menu"}])
         return f"<b>My request</b>\n\n{body}", {"inline_keyboard": rows}
 
+    async def bot_username(self):
+        """The bot's @username (BOT_USERNAME var if set, otherwise getMe, kept in memory)."""
+        raw = getattr(self.env_ref, "BOT_USERNAME", None) if getattr(self, "env_ref", None) else None
+        if raw:
+            return str(raw).lstrip("@").strip()
+        hit = _CACHE.get("botname")
+        if hit:
+            return hit[1]
+        d = as_json(await self.tg("getMe", {})) or {}
+        name = (d.get("result") or {}).get("username") or ""
+        if name:
+            _CACHE["botname"] = (0, name)
+        return name
+
+    async def refer_view(self, uid):
+        name = await self.bot_username()
+        if not name:
+            return ("<b>Refer</b>\n\nReferral link isn't available right now. Please try again later.",
+                    {"inline_keyboard": [[{"text": "Main menu", "callback_data": "menu"}]]})
+        link = f"https://t.me/{name}?start=ref_{uid}"
+        share_text = "Join me on this bot for fast 1xBet deposits and withdrawals!"
+        share_url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_text, safe='')}"
+        text = (
+            "<b>Refer a friend</b>\n\n"
+            "Share your personal link with friends. Tap <b>Share</b> to send it, "
+            "or <b>Copy link</b> to copy it.\n\n"
+            f"<blockquote>{esc(link)}</blockquote>"
+        )
+        markup = {"inline_keyboard": [
+            [{"text": "Share", "url": share_url}],
+            [{"text": "Copy link", "copy_text": {"text": link}}],
+            [{"text": "Main menu", "callback_data": "menu"}],
+        ]}
+        return text, markup
+
     def help_view(self, uid):
         lines = [
             "<b>Help</b>\n",
             "<b>Deposit</b> · send the amount, your 1xBet ID, then your payment proof.",
             "<b>Withdraw</b> · send your 4-character withdraw code, then where to receive the money.",
             "<b>My request</b> · see or close your open request.",
+            "<b>Refer</b> · get your personal link to share with friends.",
             ("<b>Online check</b> · when you tap Deposit or Withdraw, the bot first confirms the agent is online."
              if self.alt_on else
              "<b>Is agent online?</b> · ask the agent to confirm they are available."),
@@ -2545,6 +2582,12 @@ class Bot:
             res, _ = await self.close_request(rid, "user")
             await self.answer(q, "Request closed." if res == "ok" else "The admin already handled it.", True)
             out, markup = await self.hist_view(uid)
+            return await self.ui(chat_id, out, markup)
+
+        if data == "ref":
+            await self.answer(q)
+            await self.clear_state(chat_id)
+            out, markup = await self.refer_view(uid)
             return await self.ui(chat_id, out, markup)
 
         if data == "hist":
